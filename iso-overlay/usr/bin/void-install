@@ -1,0 +1,1108 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, RedGale7
+# void-install - a friendly, guided installer for Void Linux.
+#
+# Modelled on archinstall's "one menu, every setting visible" workflow, built
+# on dialog(1) with a blue/grey theme. Networking is NetworkManager (nmtui) with
+# wpa_supplicant as its Wi-Fi backend (the Void default); no other network daemons.
+#
+# Environment (for testing):
+#   VOID_INSTALL_DRYRUN=1   walk through everything, change nothing
+#   VOID_INSTALL_TARGET=dir mount point for the new system (default /mnt)
+#   VOID_INSTALL_LOG=file   log file (default /var/log/void-install.log)
+
+VERSION="0.1.0"
+PROG=${0##*/}
+
+# ---------------------------------------------------------------- settings ---
+DRYRUN=${VOID_INSTALL_DRYRUN:-0}
+TARGET=${VOID_INSTALL_TARGET:-/mnt}
+LOG=${VOID_INSTALL_LOG:-/var/log/void-install.log}
+REPO_DEFAULT="https://repo-default.voidlinux.org/current"
+
+SHARE_DIR=$(cd "$(dirname "$(readlink -f "$0")")/../share/void-install" 2>/dev/null && pwd)
+SHARE_DIR=${SHARE_DIR:-/usr/share/void-install}
+
+UEFI=0; [ -d /sys/firmware/efi ] && UEFI=1
+case ${VOID_INSTALL_BOOTMODE:-} in bios) UEFI=0 ;; uefi) UEFI=1 ;; esac   # testing override
+EFI_BITS=64
+[ -r /sys/firmware/efi/fw_platform_size ] && EFI_BITS=$(cat /sys/firmware/efi/fw_platform_size)
+
+declare -A C=(
+    [KEYMAP]=us [LOCALE]=en_US.UTF-8 [TIMEZONE]=UTC [HOSTNAME]=void
+    [DISK_MODE]="" [DISK]="" [FS]=ext4 [SWAP_GB]=0 [SEP_HOME]=0
+    [P_ROOT]="" [P_EFI]="" [P_SWAP]="" [P_HOME]="" [EFI_FORMAT]=1 [HOME_FORMAT]=0
+    [USERNAME]="" [FULLNAME]="" [ADMIN]=1 [ROOT_MODE]=set
+    [PROFILE]="" [EXTRA]="" [REPO]=""
+)
+# Secrets live only in memory; they are never written to disk or the log.
+USERPASS=""; ROOTPASS=""
+MOUNTED=0
+
+# ------------------------------------------------------------------ logging ---
+log() { printf '%s\n' "$*" >>"$LOG" 2>/dev/null; }
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+if ! { : >>"$LOG"; } 2>/dev/null; then LOG=/tmp/void-install.log; : >>"$LOG"; fi
+log "=== void-install $VERSION started $(date) (dryrun=$DRYRUN uefi=$UEFI) ==="
+
+# ----------------------------------------------------------------- profiles ---
+# Every package name below is verified against the Void repository by
+# tests/check-packages.sh.
+DESKTOP_COMMON="xorg-minimal xorg-input-drivers mesa-dri dejavu-fonts-ttf noto-fonts-ttf
+ elogind polkit pipewire wireplumber alsa-pipewire xdg-user-dirs xdg-utils
+ network-manager-applet gvfs gvfs-mtp gvfs-smb udisks2 ntfs-3g firefox"
+
+profile_name() {
+    case $1 in
+        minimal) echo "Minimal (no desktop)" ;;
+        server)  echo "Server (no desktop)" ;;
+        xfce)    echo "XFCE" ;;
+        kde)     echo "KDE Plasma" ;;
+        gnome)   echo "GNOME" ;;
+        lxqt)    echo "LXQt" ;;
+        *)       echo "" ;;
+    esac
+}
+profile_desc() {
+    case $1 in
+        minimal) echo "Command line only. Smallest; for experienced users." ;;
+        server)  echo "Command line + SSH (on), Docker (on), htop." ;;
+        xfce)    echo "Light and fast, traditional layout. Great first choice." ;;
+        kde)     echo "Modern, very customisable, Windows-like. Heavier." ;;
+        gnome)   echo "Clean and simple, tablet-like workflow. Heavier." ;;
+        lxqt)    echo "Very light, classic Windows-style desktop." ;;
+    esac
+}
+profile_packages() {
+    case $1 in
+        minimal) echo "" ;;
+        server)  echo "htop openssh docker docker-compose" ;;
+        xfce)  echo "$DESKTOP_COMMON xfce4 lightdm lightdm-gtk-greeter gnome-themes-standard gnome-keyring xfce4-pulseaudio-plugin pavucontrol" ;;
+        kde)   echo "$DESKTOP_COMMON kde-plasma kde-baseapps konsole sddm" ;;
+        gnome) echo "$DESKTOP_COMMON gnome gdm" ;;
+        lxqt)  echo "$DESKTOP_COMMON lxqt sddm pavucontrol-qt" ;;
+    esac
+}
+profile_services() {
+    case $1 in
+        minimal) echo "" ;;
+        server)  echo "sshd containerd docker" ;;
+        xfce)  echo "lightdm polkitd" ;;
+        kde)   echo "sddm polkitd" ;;
+        gnome) echo "gdm polkitd" ;;
+        lxqt)  echo "sddm polkitd" ;;
+    esac
+}
+
+# Packages every installation gets, regardless of profile.
+base_packages() {
+    local p="base-system NetworkManager dbus chrony nano bash-completion curl"
+    if (( UEFI )); then
+        p+=" efibootmgr"
+        [ "$EFI_BITS" = 32 ] && p+=" grub-i386-efi" || p+=" grub-x86_64-efi"
+    else
+        p+=" grub"
+    fi
+    [ "${C[DISK_MODE]}" = manual ] && p+=" os-prober"
+    echo "$p"
+}
+
+is_desktop() { case "${C[PROFILE]}" in ""|minimal|server) return 1 ;; *) return 0 ;; esac; }
+
+# Hardware-dependent extras (graphics, firmware, bluetooth).
+hardware_packages() {
+    local gpu cpu pk=""
+    gpu=$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' || true)
+    cpu=$(grep -m1 vendor_id /proc/cpuinfo 2>/dev/null || true)
+    case $cpu in *AuthenticAMD*) pk+=" linux-firmware-amd" ;; *GenuineIntel*) pk+=" linux-firmware-intel" ;; esac
+    if is_desktop; then
+        case $gpu in *'[8086:'*|*Intel*) pk+=" mesa-vulkan-intel intel-video-accel" ;; esac
+        case $gpu in *'[1002:'*|*AMD*|*ATI*) pk+=" mesa-vulkan-radeon mesa-vaapi linux-firmware-amd" ;; esac
+        case $gpu in *'[10de:'*|*NVIDIA*) pk+=" linux-firmware-nvidia" ;; esac
+        if [ -n "$(ls /sys/class/bluetooth 2>/dev/null)" ]; then pk+=" bluez"; [ "${C[PROFILE]}" = xfce ] && pk+=" blueman"; fi
+    fi
+    echo "$pk"
+}
+hardware_services() {
+    [ -n "$(ls /sys/class/bluetooth 2>/dev/null)" ] && is_desktop && echo bluetoothd
+}
+
+all_packages() {
+    printf '%s\n' $(base_packages) $(profile_packages "${C[PROFILE]}") $(hardware_packages) ${C[EXTRA]} | awk '!seen[$0]++' | tr '\n' ' '
+}
+
+# ---------------------------------------------------------------------- UI ----
+BACKTITLE="Void Linux Installer $VERSION"
+calc_size() {
+    local l c
+    read -r l c < <(stty size 2>/dev/null </dev/tty)
+    l=${l:-24}; c=${c:-80}
+    BOX_W=$((c - 8)); ((BOX_W > 100)) && BOX_W=100; ((BOX_W < 60)) && BOX_W=$((c - 2))
+    BOX_H=$((l - 6)); ((BOX_H > 32)) && BOX_H=32; ((BOX_H < 14)) && BOX_H=14
+    SCR_L=$l; SCR_C=$c
+}
+
+setup_theme() {
+    [ -r "$SHARE_DIR/dialogrc" ] && export DIALOGRC="$SHARE_DIR/dialogrc"
+    # Bigger console font on a real Linux console. Picked from the framebuffer
+    # width so text is "medium" rather than tiny on modern screens.
+    if [ "$TERM" = linux ] && [ -z "${VOID_INSTALL_NOFONT:-}" ] && command -v setfont >/dev/null; then
+        local w font
+        w=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+        w=${w:-0}
+        # ~120-160 columns: comfortably readable, not tiny, not huge
+        if   ((w >= 3000)); then font=ter-v32b
+        elif ((w >= 1900)); then font=ter-v24b
+        elif ((w >= 1000)); then font=ter-v20b
+        fi
+        [ -n "$font" ] && setfont "$font" 2>/dev/null
+    fi
+    calc_size
+    export NCURSES_NO_UTF8_ACS=1
+}
+
+# dialog prints its answer on stderr; swap so $(...) captures it.
+dlg() {
+    dialog --colors --cr-wrap --no-collapse --backtitle "$BACKTITLE" "$@" 3>&1 1>&2 2>&3 3>&-
+    local rc=$?
+    [ -n "${VOID_INSTALL_DEBUG:-}" ] && log "dlg rc=$rc: ${*:1:6}"
+    return $rc
+}
+
+# This dialog build gives a zero-height text area for "height 0 + explicit
+# width", so we size boxes ourselves: count wrapped lines, add chrome.
+text_lines() { # text -> number of screen lines when wrapped to the box width
+    printf '%b\n' "$1" | sed -E 's/\\Z.//g' |
+        awk -v w=$((BOX_W - 6)) '{ l=length($0); n += (l<=w) ? 1 : int((l + w - 1) / w) } END { print n+0 }'
+}
+# fit_opts TEXT EXTRA_ROWS -> FIT_H (box height) and FIT_X (scrollbar if too tall)
+fit_opts() {
+    local n; n=$(text_lines "$1")
+    FIT_X=()
+    FIT_H=$((n + ${2:-4}))
+    if ((FIT_H > SCR_L - 2)); then FIT_H=$((SCR_L - 3)); FIT_X=(--scrollbar); fi
+}
+msg() { # title, text
+    calc_size; fit_opts "$2" 4
+    dlg --title " $1 " "${FIT_X[@]}" --ok-label "OK" --msgbox "$2" "$FIT_H" "$BOX_W"
+}
+yesno() { # title, text, [defaultno]
+    calc_size; fit_opts "$2" 4
+    local extra=("${FIT_X[@]}")
+    [ "${3:-}" = defaultno ] && extra+=(--defaultno)
+    dlg --title " $1 " "${extra[@]}" --yes-label "Yes" --no-label "No" --yesno "$2" "$FIT_H" "$BOX_W"
+}
+input() { # title, text, default  -> stdout
+    calc_size; fit_opts "$2" 7
+    dlg --title " $1 " --ok-label "Next" --cancel-label "Back" --inputbox "$2" "$FIT_H" "$BOX_W" "${3:-}"
+}
+secret() { # title, text -> stdout
+    calc_size; fit_opts "$2" 7
+    dlg --title " $1 " --insecure --ok-label "Next" --cancel-label "Back" --passwordbox "$2" "$FIT_H" "$BOX_W"
+}
+# dialog centres menu lists; padding every item to the full width makes them
+# left-aligned instead.  vlen ignores colour escapes when measuring.
+vlen() { local t=${1//\\Z?/}; echo "${#t}"; }
+padto() { local n; n=$(vlen "$1"); printf '%s%*s' "$1" $(( $2 > n ? $2 - n : 0 )) ''; }
+
+# menu TITLE TEXT DEFAULT key item [key item]...   (keys hidden, returns key)
+# With MENU_TAGS=1 the first column is shown (and returned) instead - used by
+# the main menu, where the tag is the human label and items may contain colour.
+menu() {
+    calc_size
+    local title=$1 text=$2 def=$3; shift 3
+    local tl lh iw args=() tagw=0 opt=(--no-tags) n=$(($# / 2)) h t i
+    tl=$(text_lines "$text")
+    lh=$((BOX_H - tl - 7)); ((lh < 3)) && lh=3
+    ((n < lh)) && lh=$n
+    h=$((tl + lh + 7)); ((h > BOX_H)) && h=$BOX_H
+    if [ "${MENU_TAGS:-0}" = 1 ]; then
+        opt=()
+        for ((i = 1; i <= $#; i += 2)); do t=${!i}; ((${#t} > tagw)) && tagw=${#t}; done
+    fi
+    iw=$((BOX_W - 12 - tagw))
+    while (($#)); do args+=("$1" "$(padto "$2" "$iw")"); shift 2; done
+    dlg --title " $title " --default-item "$def" "${opt[@]}" --ok-label "Select" \
+        --cancel-label "Back" --menu "$text" "$h" "$BOX_W" "$lh" "${args[@]}"
+}
+
+RED='\Z1\Zb'; GREEN='\Z2\Zb'; BLUE='\Z4\Zb'; BOLD='\Zb'; NORM='\Zn'
+
+# ------------------------------------------------------- command execution ---
+run() { # destructive / state-changing command; honours dry run
+    log "+ $*"
+    if ((DRYRUN)); then log "  (dry run: skipped)"; return 0; fi
+    "$@" >>"$LOG" 2>&1
+}
+inchroot() { run chroot "$TARGET" "$@"; }
+
+# Run a long command and show its output live inside a dialog progress box.
+run_stage() { # title, text, cmd...
+    local title=$1 text=$2; shift 2
+    calc_size
+    log "== stage: $title :: $*"
+    if ((DRYRUN)); then
+        { echo "[dry run] $title"; echo "[dry run] would run: $*"; sleep 0.3; } 2>&1 | tee -a "$LOG" |
+            dlg --title " $title " --progressbox "$text" "$BOX_H" "$BOX_W"
+        return 0
+    fi
+    "$@" 2>&1 | tee -a "$LOG" | dlg --title " $title " --progressbox "$text" "$BOX_H" "$BOX_W"
+    return "${PIPESTATUS[0]}"
+}
+
+# ----------------------------------------------------------------- network ----
+net_status() { # prints a short human description
+    command -v nmcli >/dev/null || { echo "unknown (NetworkManager tools missing)"; return; }
+    local dev type state conn
+    while IFS=: read -r dev type state conn; do
+        if [ "$state" = connected ]; then
+            case $type in
+                ethernet) echo "Connected (Ethernet)"; return ;;
+                wifi)     echo "Connected (Wi-Fi: ${conn//\\/})"; return ;;
+            esac
+        fi
+    done < <(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null)
+    echo "Not connected"
+}
+repo_url() {
+    [ -n "${C[REPO]}" ] && { echo "${C[REPO]}"; return; }
+    local r
+    r=$(grep -rh '^repository=' /etc/xbps.d /usr/share/xbps.d 2>/dev/null | head -1 | cut -d= -f2)
+    echo "${r:-$REPO_DEFAULT}"
+}
+have_internet() { curl -fsS -m 8 -o /dev/null -I "$(repo_url)/" 2>>"$LOG"; }
+
+menu_network() {
+    local sel=1 st
+    while true; do
+        st=$(net_status)
+        sel=$(menu "Network" "Current status: ${BOLD}${st}${NORM}\n\nVoid is downloaded during installation, so you need an internet connection.\n\nCable (Ethernet) connects by itself. For Wi-Fi, open the network manager, choose \"Activate a connection\", pick your network and type the password." "$sel" \
+            1 "Connect to Wi-Fi / manage connections (nmtui)" \
+            2 "Test the internet connection" \
+            3 "Go back") || return
+        case $sel in
+            1)
+                ((DRYRUN)) || rfkill unblock wifi 2>/dev/null
+                if ! ((DRYRUN)) && ! nmcli -t general status >/dev/null 2>&1; then
+                    msg "Network service not ready" "The network service is still starting. Wait a few seconds and try again.\n\nIf this keeps happening, switch to another console with Alt+F2 and run:\n  sudo sv restart NetworkManager"
+                else
+                    ((DRYRUN)) || nmtui
+                    clear
+                fi ;;
+            2)
+                dlg --title " Testing " --infobox "Contacting $(repo_url) ..." 4 "$BOX_W"
+                if ((DRYRUN)) || have_internet; then
+                    msg "Network test" "${GREEN}Success!${NORM} The internet connection works."
+                else
+                    msg "Network test" "${RED}Could not reach the Void servers.${NORM}\n\nCheck that you are connected (option 1), that your Wi-Fi password is right, and that the network doesn't require a login page first."
+                fi ;;
+            3) return ;;
+        esac
+    done
+}
+
+# ------------------------------------------------- keyboard/locale/timezone ---
+menu_keymap() {
+    local common="us uk de fr es it pt-latin1 br-abnt2 ru se no dk fi pl cz tr jp106 us-acentos dvorak colemak"
+    local all items=() k
+    all=$(find /usr/share/kbd/keymaps -type f -name '*.map.gz' -printf '%f\n' 2>/dev/null | sed 's/\.map\.gz$//' | sort -u)
+    [ -z "$all" ] && all=$common
+    for k in $common; do grep -qx "$k" <<<"$all" && items+=("$k" "$k   (common)"); done
+    items+=("-" "------------------ all layouts ------------------")
+    while read -r k; do items+=("$k" "$k"); done <<<"$all"
+    local pick
+    pick=$(menu "Keyboard layout" "Choose the layout that matches your keyboard.\nThis changes how keys behave right now and on the installed system." "${C[KEYMAP]}" "${items[@]}") || return
+    [ "$pick" = "-" ] && return
+    C[KEYMAP]=$pick
+    ((DRYRUN)) || loadkeys "$pick" 2>/dev/null
+}
+
+menu_locale() {
+    local items=() l pick
+    while read -r l; do items+=("$l" "$l"); done < <(
+        grep -E '^#?[a-z]{2,3}_[A-Z]{2}(@[a-z]+)?\.UTF-8 UTF-8' /etc/default/libc-locales 2>/dev/null |
+            sed -E 's/^#//' | awk '{print $1}' | sort -u)
+    [ ${#items[@]} -eq 0 ] && items=(en_US.UTF-8 "en_US.UTF-8")
+    pick=$(menu "Language" "Choose the language and regional formats (dates, currency) for the system.\nEnglish (United States) is en_US.UTF-8." "${C[LOCALE]}" "${items[@]}") || return
+    C[LOCALE]=$pick
+}
+
+menu_timezone() {
+    local regions=() r region city items=() pick
+    # canonical regions only (the zoneinfo tree also has legacy alias folders)
+    for r in Africa America Antarctica Arctic Asia Atlantic Australia Europe Indian Pacific; do
+        [ -d "/usr/share/zoneinfo/$r" ] && regions+=("$r" "$r")
+    done
+    regions+=("UTC" "UTC (no region)")
+    local def=${C[TIMEZONE]%%/*}; [ "$def" = UTC ] && def=${regions[0]}
+    region=$(menu "Time zone - region" "Where are you? Pick your continent or region first." "$def" "${regions[@]}") || return
+    if [ "$region" = UTC ]; then C[TIMEZONE]=UTC; return; fi
+    while read -r city; do items+=("$region/$city" "${city//_/ }"); done < <(
+        find "/usr/share/zoneinfo/$region" -type f -printf '%P\n' 2>/dev/null | sort)
+    pick=$(menu "Time zone - city" "Now pick the city (or the nearest one) in $region." "${C[TIMEZONE]}" "${items[@]}") || return
+    C[TIMEZONE]=$pick
+}
+
+# --------------------------------------------------------------------- disks --
+human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 B"; }
+live_disk() {
+    local src
+    src=$(findmnt -no SOURCE /run/initramfs/live 2>/dev/null)
+    [ -n "$src" ] && lsblk -no PKNAME "$src" 2>/dev/null | head -1
+}
+list_disks() { # prints: /dev/name
+    local d type live
+    live=$(live_disk)
+    while read -r d type; do
+        [ "$type" = disk ] || continue
+        case $d in /dev/zram*|/dev/loop*|/dev/sr*|/dev/ram*) continue ;; esac
+        [ -n "$live" ] && [ "$d" = "/dev/$live" ] && continue
+        echo "$d"
+    done < <(lsblk -dnpo NAME,TYPE 2>/dev/null)
+}
+pdev() { # disk, partition number
+    if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "$1$2"; fi
+}
+disk_desc() { # /dev/x -> "465.8G  Samsung SSD 970 (nvme)"
+    local d=$1 size model tran
+    size=$(lsblk -dno SIZE "$d" 2>/dev/null)
+    model=$(lsblk -dno MODEL "$d" 2>/dev/null | sed 's/ *$//')
+    tran=$(lsblk -dno TRAN "$d" 2>/dev/null)
+    echo "${size:-?}  ${model:-Unknown disk}${tran:+ ($tran)}"
+}
+disk_bytes() { blockdev --getsize64 "$1" 2>/dev/null || echo 0; }
+
+choose_disk() { # -> stdout /dev/x
+    local items=() d
+    while read -r d; do items+=("$d" "$(printf '%-12s %s' "$d" "$(disk_desc "$d")")"); done < <(list_disks)
+    if [ ${#items[@]} -eq 0 ]; then
+        msg "No disks found" "No installable disk was detected.\n\nIf you are in a virtual machine, add a virtual disk first."
+        return 1
+    fi
+    menu "Choose a disk" "Which disk should Void be installed on?" "${C[DISK]}" "${items[@]}"
+}
+
+# ---- layout planning -------------------------------------------------------
+# LAYOUT rows: "device|mountpoint|fstype|format(0/1)|description"
+LAYOUT=()
+build_layout() {
+    LAYOUT=()
+    local d=${C[DISK]} n=1 root_fs=${C[FS]}
+    if [ "${C[DISK_MODE]}" = auto ]; then
+        if ((UEFI)); then
+            LAYOUT+=("$(pdev "$d" $n)|/boot/efi|vfat|1|Boot partition (EFI, 1 GiB)"); ((n++))
+        else
+            ((n++))  # bios_grub partition: not mounted, not listed as a filesystem
+        fi
+        ((${C[SWAP_GB]} > 0)) && { LAYOUT+=("$(pdev "$d" $n)|swap|swap|1|Swap (${C[SWAP_GB]} GiB)"); ((n++)); }
+        LAYOUT+=("$(pdev "$d" $n)|/|$root_fs|1|System (Void Linux)"); ((n++))
+        ((${C[SEP_HOME]})) && LAYOUT+=("$(pdev "$d" $n)|/home|$root_fs|1|Personal files (/home)")
+    elif [ "${C[DISK_MODE]}" = manual ]; then
+        [ -n "${C[P_ROOT]}" ] && LAYOUT+=("${C[P_ROOT]}|/|$root_fs|1|System (Void Linux)")
+        [ -n "${C[P_EFI]}"  ] && LAYOUT+=("${C[P_EFI]}|/boot/efi|vfat|${C[EFI_FORMAT]}|Boot partition (EFI)")
+        [ -n "${C[P_SWAP]}" ] && LAYOUT+=("${C[P_SWAP]}|swap|swap|1|Swap")
+        [ -n "${C[P_HOME]}" ] && LAYOUT+=("${C[P_HOME]}|/home|$root_fs|${C[HOME_FORMAT]}|Personal files (/home)")
+    fi
+}
+
+layout_text() {
+    build_layout
+    local row dev mp fs fmt desc act out=""
+    if [ "${C[DISK_MODE]}" = auto ]; then
+        out+="${RED}ERASE ENTIRE DISK:${NORM} ${C[DISK]}  ($(disk_desc "${C[DISK]}"))\n"
+        out+="All existing data on it will be permanently destroyed.\n\n"
+    fi
+    out+=$(printf '%-16s %-10s %-7s %-16s %s' "Partition" "Mount" "Type" "Action" "Purpose")"\n"
+    if [ "${C[DISK_MODE]}" = auto ] && ! ((UEFI)); then
+        out+=$(printf '%-16s %-10s %-7s ' "$(pdev "${C[DISK]}" 1)" "-" "-")"$(printf '%-16s' 'create') BIOS boot area (1 MiB, needed by GRUB)\n"
+    fi
+    for row in "${LAYOUT[@]}"; do
+        IFS='|' read -r dev mp fs fmt desc <<<"$row"
+        if [ "$fmt" = 1 ]; then act="${RED}$(printf '%-16s' 'format (erase)')${NORM}"
+        else act=$(printf '%-16s' 'keep data'); fi
+        out+=$(printf '%-16s %-10s %-7s ' "$dev" "$mp" "$fs")"$act $desc\n"
+    done
+    printf '%s' "$out"
+}
+
+disk_summary() {
+    case ${C[DISK_MODE]} in
+        auto)   echo "Erase ${C[DISK]} -> ${C[FS]}$( ((C[SWAP_GB])) && echo ", ${C[SWAP_GB]}G swap")$( ((C[SEP_HOME])) && echo ", separate /home")" ;;
+        manual) [ -n "${C[P_ROOT]}" ] && echo "Manual: root on ${C[P_ROOT]} (${C[FS]})" || echo "" ;;
+        *)      echo "" ;;
+    esac
+}
+
+menu_disk() {
+    local pick
+    pick=$(menu "Disk setup" "How do you want to set up the disk?\n\nNothing is changed on your disk until you confirm on the final summary screen." "${C[DISK_MODE]:-auto}" \
+        auto   "Erase a whole disk and install Void on it  (recommended)" \
+        manual "Use partitions I have already made / make them myself  (advanced)") || return
+    case $pick in
+        auto)   disk_auto ;;
+        manual) disk_manual ;;
+    esac
+}
+
+disk_auto() {
+    local d fs swap home size
+    d=$(choose_disk) || return
+    size=$(disk_bytes "$d")
+    if ((size > 0 && size < 12 * 1024 * 1024 * 1024)); then
+        msg "Disk too small" "$d is only $(human "$size"). Void needs at least about 12 GiB (more for a desktop)."
+        return
+    fi
+    fs=$(menu "File system" "Pick how the system partition is formatted.\nIf unsure, keep the first choice." "${C[FS]}" \
+        ext4  "ext4   - the safe, well-tested default  (recommended)" \
+        btrfs "btrfs  - snapshots and compression, a bit more advanced" \
+        xfs   "xfs    - good with large files") || return
+    swap=$(menu "Swap space" "Swap is disk space used as overflow memory and for hibernation.\nMost computers are fine with 2-4 GiB." "${C[SWAP_GB]}" \
+        0 "No swap" 2 "2 GiB" 4 "4 GiB  (a good default)" 8 "8 GiB" 16 "16 GiB") || return
+    home=0
+    if ((size >= 100 * 1024 * 1024 * 1024)); then
+        yesno "Separate home partition" "Keep your personal files (/home) on their own partition?\n\nThis makes reinstalling later easier, but is optional. Choose No if unsure." defaultno && home=1
+    fi
+    C[DISK_MODE]=auto C[DISK]=$d C[FS]=$fs C[SWAP_GB]=$swap C[SEP_HOME]=$home
+    C[P_ROOT]="" C[P_EFI]="" C[P_SWAP]="" C[P_HOME]=""
+}
+
+list_partitions() { # prints "dev|desc"
+    local p live
+    live=$(live_disk)
+    while read -r p; do
+        [ -n "$live" ] && [[ $p == /dev/$live* ]] && continue
+        echo "$p|$(lsblk -dno SIZE "$p") $(lsblk -dno FSTYPE "$p") $(lsblk -dno LABEL "$p")"
+    done < <(lsblk -lnpo NAME,TYPE | awk '$2=="part"||$2=="lvm"||$2=="crypt"||$2=="md"{print $1}')
+}
+pick_partition() { # title, text, allow_none(0/1) -> stdout (empty = none)
+    local items=() p desc
+    ((${3:-0})) && items+=("none" "(none)")
+    while IFS='|' read -r p desc; do items+=("$p" "$(printf '%-16s %s' "$p" "$desc")"); done < <(list_partitions)
+    if [ ${#items[@]} -eq 0 ]; then msg "No partitions" "No partitions found. Create some first."; return 1; fi
+    local r
+    r=$(menu "$1" "$2" "" "${items[@]}") || return 1
+    [ "$r" = none ] && r=""
+    echo "$r"
+}
+
+disk_manual() {
+    local d r e
+    d=$(choose_disk) || return
+    if yesno "Partition editor" "Open the partition editor (cfdisk) for $d now?\n\nChoose No if the partitions already exist.\n\n${BOLD}Tip:${NORM} for a UEFI computer you need an \"EFI System\" partition (about 1 GiB) and a \"Linux filesystem\" partition for the system. On an old BIOS computer using GPT you also need a 1 MiB \"BIOS boot\" partition."; then
+        ((DRYRUN)) || cfdisk "$d"
+        clear; ((DRYRUN)) || { partprobe "$d" 2>/dev/null; udevadm settle 2>/dev/null; }
+    fi
+    r=$(pick_partition "System partition (/)" "Which partition should hold the Void system?\nIt will be ${RED}formatted (erased)${NORM}." 0) || return
+    local fs
+    fs=$(menu "File system" "File system for the system partition." "${C[FS]}" \
+        ext4 "ext4 (recommended)" btrfs "btrfs" xfs "xfs") || return
+    C[P_ROOT]=$r C[FS]=$fs C[DISK]=$d C[DISK_MODE]=manual C[P_EFI]="" C[P_SWAP]="" C[P_HOME]=""
+    if ((UEFI)); then
+        e=$(pick_partition "EFI boot partition" "Pick the EFI System Partition (needed to boot on this UEFI computer).\nIf another OS already uses it, it will be shared." 0) || return
+        C[P_EFI]=$e
+        if [ "$(lsblk -dno FSTYPE "$e" 2>/dev/null)" = vfat ]; then
+            yesno "EFI partition" "$e already has a FAT file system.\n\nKeep its contents (needed if another OS boots from it)?" && C[EFI_FORMAT]=0 || C[EFI_FORMAT]=1
+        else
+            C[EFI_FORMAT]=1
+        fi
+    fi
+    e=$(pick_partition "Swap partition (optional)" "Pick a swap partition, or (none)." 1) && C[P_SWAP]=$e
+    e=$(pick_partition "Home partition (optional)" "Pick a separate partition for /home, or (none)." 1) && C[P_HOME]=$e
+    if [ -n "${C[P_HOME]}" ]; then
+        yesno "Home partition" "Format ${C[P_HOME]}?\n\nChoose No to keep existing files on it." defaultno && C[HOME_FORMAT]=1 || C[HOME_FORMAT]=0
+    fi
+}
+
+validate_disk() { # returns 0 ok; prints problems to stdout
+    build_layout
+    local d=${C[DISK]} seen="" row dev mp
+    if [ -z "${C[DISK_MODE]}" ]; then echo "No disk chosen."; return 1; fi
+    if [ "${C[DISK_MODE]}" = manual ]; then
+        [ -z "${C[P_ROOT]}" ] && { echo "No system (/) partition chosen."; return 1; }
+        ((UEFI)) && [ -z "${C[P_EFI]}" ] && { echo "This is a UEFI computer: an EFI boot partition is required."; return 1; }
+        if ! ((UEFI)) && ! ((DRYRUN)) && command -v parted >/dev/null; then
+            if parted -s "$d" print 2>/dev/null | grep -qi 'Partition Table: gpt' &&
+               ! parted -s "$d" print 2>/dev/null | grep -qi 'bios_grub'; then
+                echo "$d uses GPT but has no 1 MiB \"BIOS boot\" partition, which GRUB needs on non-UEFI computers. Add one in the partition editor."
+                return 1
+            fi
+        fi
+    fi
+    for row in "${LAYOUT[@]}"; do
+        IFS='|' read -r dev mp _ <<<"$row"
+        [ "$mp" = swap ] && mp="swap:$dev"
+        case " $seen " in *" $dev "*) echo "$dev is used for two different purposes."; return 1 ;; esac
+        seen+=" $dev"
+        if ! ((DRYRUN)) && [ "${C[DISK_MODE]}" = manual ] && [ ! -b "$dev" ]; then echo "$dev does not exist."; return 1; fi
+    done
+    return 0
+}
+
+# ------------------------------------------------------------------ accounts --
+menu_user() {
+    local u full p1 p2 admin=1
+    u=$(input "User account" "Create your everyday user account.\n\nUsername (lowercase letters, numbers, - and _; start with a letter):" "${C[USERNAME]}") || return
+    if ! [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        msg "Invalid username" "Usernames may only contain lowercase letters, numbers, \"-\" and \"_\", and must start with a letter."
+        return
+    fi
+    case $u in root|daemon|bin|sys|nobody) msg "Reserved name" "\"$u\" is a reserved system name. Please pick another."; return ;; esac
+    full=$(input "User account" "Your full name (optional, shown on the login screen):" "${C[FULLNAME]}") || return
+    while true; do
+        p1=$(secret "User account" "Choose a password for $u:") || return
+        [ -z "$p1" ] && { msg "Password" "The password can't be empty."; continue; }
+        p2=$(secret "User account" "Type the password again to confirm:") || return
+        [ "$p1" = "$p2" ] && break
+        msg "Password" "${RED}The passwords did not match.${NORM} Please try again."
+    done
+    yesno "Administrator" "Should $u be an administrator?\n\nAdministrators can install software and change system settings by typing their own password (sudo). Recommended: Yes." || admin=0
+    C[USERNAME]=$u C[FULLNAME]=${full//[:\\]/} C[ADMIN]=$admin USERPASS=$p1
+    if [ "$admin" = 0 ] && [ "${C[ROOT_MODE]}" = lock ]; then
+        msg "Note" "Because $u is not an administrator, you also need a root password. Opening that screen now."
+        menu_root
+    fi
+}
+
+menu_root() {
+    local pick p1 p2
+    pick=$(menu "Root (super-user) account" "The root account can do anything on the system. Set a password for it, or lock it and use your own administrator account with sudo instead." "${C[ROOT_MODE]}" \
+        set  "Set a root password" \
+        lock "Lock the root account - use sudo only") || return
+    if [ "$pick" = set ]; then
+        while true; do
+            p1=$(secret "Root password" "Choose a root password:") || return
+            [ -z "$p1" ] && { msg "Password" "The password can't be empty."; continue; }
+            p2=$(secret "Root password" "Type it again to confirm:") || return
+            [ "$p1" = "$p2" ] && break
+            msg "Password" "${RED}The passwords did not match.${NORM} Please try again."
+        done
+        ROOTPASS=$p1
+    fi
+    C[ROOT_MODE]=$pick
+}
+
+menu_hostname() {
+    local h
+    h=$(input "Computer name" "Choose a name for this computer. It appears on your network.\n(letters, numbers and \"-\"; no spaces)" "${C[HOSTNAME]}") || return
+    if [[ $h =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then C[HOSTNAME]=$h
+    else msg "Invalid name" "That isn't a valid computer name. Use letters, numbers and \"-\" only."; fi
+}
+
+# ----------------------------------------------------------------- software --
+menu_profile() {
+    local items=() p pick
+    for p in xfce kde gnome lxqt server minimal; do
+        items+=("$p" "$(printf '%-22s %s' "$(profile_name $p)" "$(profile_desc $p)")")
+    done
+    pick=$(menu "Desktop" "Choose what you want to see after you log in.\nYou can always install another desktop later.\n\nUsing a desktop pulls roughly 1-3 GB of downloads (Minimal: ~0.5 GB)." "${C[PROFILE]:-xfce}" "${items[@]}") || return
+    C[PROFILE]=$pick
+}
+
+menu_extra() {
+    local pk bad="" p
+    pk=$(input "Extra software" "Optional: extra packages to install, separated by spaces\n(for example: vlc libreoffice git).\nLeave empty for none. Search names at https://voidlinux.org/packages/" "${C[EXTRA]}") || return
+    pk=$(tr -s ' \t' ' ' <<<"$pk" | sed 's/^ //; s/ $//')
+    if [[ -n $pk && ! $pk =~ ^[A-Za-z0-9._+\ -]+$ ]]; then
+        msg "Invalid input" "Package names may only contain letters, numbers and . _ + - (separated by spaces)."
+        return
+    fi
+    if [ -n "$pk" ] && ! ((DRYRUN)); then
+        dlg --title " Checking " --infobox "Checking package names ..." 4 "$BOX_W"
+        for p in $pk; do xbps-query -R -p pkgver "$p" >/dev/null 2>&1 || bad+=" $p"; done
+        if [ -n "$bad" ]; then
+            msg "Unknown packages" "These package names were not found:${RED}${bad}${NORM}\n\n(Are you connected to the internet? Names are case-sensitive.)"
+            return
+        fi
+    fi
+    C[EXTRA]=$pk
+}
+
+menu_mirror() {
+    local pick
+    pick=$(menu "Download server" "Where should packages be downloaded from?\nThe default works everywhere; a closer mirror can be faster." "default" \
+        default "Default (global fast servers)  (recommended)" \
+        choose  "Pick a mirror near me (xmirror)") || return
+    if [ "$pick" = choose ] && command -v xmirror >/dev/null && ! ((DRYRUN)); then
+        xmirror; clear
+        C[REPO]=""   # picked up from /etc/xbps.d by repo_url
+    else
+        C[REPO]=""
+    fi
+}
+
+# ------------------------------------------------------------ main menu glue --
+# An account setup is usable only if someone can log in AND administer the system,
+# and no password is empty (passwords are never saved, so a loaded config lacks them).
+account_ok() {
+    local root_set=0; [ "${C[ROOT_MODE]}" = set ] && root_set=1
+    if [ -n "${C[USERNAME]}" ]; then
+        [ -n "$USERPASS" ] || return 1
+        { [ "${C[ADMIN]}" = 1 ] || ((root_set)); } || return 1
+    else
+        ((root_set)) || return 1
+    fi
+    return 0
+}
+# Root: either locked on purpose, or it must have a password.
+root_ok() { [ "${C[ROOT_MODE]}" = lock ] || [ -n "$ROOTPASS" ]; }
+missing_items() {
+    local m=()
+    validate_disk >/dev/null || m+=(disk)
+    account_ok || m+=(account)
+    root_ok || m+=("root password")
+    [ -z "${C[PROFILE]}" ] && m+=(desktop)
+    echo "${m[@]}"
+}
+val() { # value, [required-if-empty]
+    [ -n "$1" ] && printf '%s' "$1" || printf '%s' "${RED}<not set>${NORM}"
+}
+
+main_menu() {
+    local sel="Network" m user_s root_s inst_s
+    while true; do
+        m=$(missing_items)
+        user_s=""; [ -n "${C[USERNAME]}" ] && user_s="${C[USERNAME]}$( [ "${C[ADMIN]}" = 1 ] && echo " (administrator)")"
+        if [ "${C[ROOT_MODE]}" = lock ]; then root_s="locked (use sudo)"
+        else root_s=$(val "$( [ -n "$ROOTPASS" ] && echo "password set")"); fi
+        if [ -z "$m" ]; then inst_s="${GREEN}Ready - start the installation${NORM}"
+        else inst_s="${RED}not ready - still needed: ${m// /, }${NORM}"; fi
+        sel=$(MENU_TAGS=1 menu "Main menu" "Work through the list from top to bottom. You can visit any item again.\nWhen everything is filled in, choose ${BOLD}Install${NORM}." "$sel" \
+            "Network"         "$(net_status)" \
+            "Keyboard layout" "${C[KEYMAP]}" \
+            "Language"        "${C[LOCALE]}" \
+            "Time zone"       "${C[TIMEZONE]}" \
+            "Disk"            "$(val "$(disk_summary)")" \
+            "User account"    "$(val "$user_s")" \
+            "Root account"    "$root_s" \
+            "Computer name"   "${C[HOSTNAME]}" \
+            "Desktop"         "$(val "$(profile_name "${C[PROFILE]}")")" \
+            "Extra software"  "${C[EXTRA]:-none}" \
+            "Download server" "$(repo_url | sed 's|https://||')" \
+            "Bootloader"      "GRUB ($( ((UEFI)) && echo "UEFI, ${EFI_BITS}-bit" || echo "BIOS/legacy" )), automatic" \
+            "Save settings"   "write your choices to a file for later" \
+            "INSTALL"         "$inst_s" \
+            "Exit"            "leave the installer") || { menu_exit; continue; }
+        case $sel in
+            "Network") menu_network ;;       "Keyboard layout") menu_keymap ;;   "Language") menu_locale ;;
+            "Time zone") menu_timezone ;;    "Disk") menu_disk ;;                "User account") menu_user ;;
+            "Root account") menu_root ;;     "Computer name") menu_hostname ;;   "Desktop") menu_profile ;;
+            "Extra software") menu_extra ;;  "Download server") menu_mirror ;;
+            "Bootloader") msg "Bootloader" "GRUB is installed automatically to the disk you chose.\n\nBoot mode detected: $( ((UEFI)) && echo "UEFI" || echo "BIOS (legacy)" ). Nothing to configure." ;;
+            "Save settings") save_config ;;
+            "INSTALL") do_install && return 0 ;;
+            "Exit") menu_exit ;;
+        esac
+    done
+}
+
+menu_exit() {
+    local pick
+    pick=$(menu "Exit" "Nothing has been changed on your disks." back \
+        back   "Return to the installer" \
+        shell  "Open a command line (type 'installer' to come back)" \
+        reboot "Restart the computer" \
+        off    "Power off") || return
+    case $pick in
+        shell)  clear; echo "Type 'exit' to return to the installer, or 'installer' at any time."; bash --login; ;;
+        reboot) clear; ((DRYRUN)) && echo "(dry run) reboot" || reboot ;;
+        off)    clear; ((DRYRUN)) && echo "(dry run) poweroff" || poweroff ;;
+    esac
+}
+
+CONF_FILE=${VOID_INSTALL_CONF:-/root/void-install.conf}
+save_config() {
+    local k
+    { echo "# void-install settings (passwords are never saved)"
+      for k in KEYMAP LOCALE TIMEZONE HOSTNAME DISK_MODE DISK FS SWAP_GB SEP_HOME P_ROOT P_EFI P_SWAP P_HOME \
+               EFI_FORMAT HOME_FORMAT USERNAME FULLNAME ADMIN ROOT_MODE PROFILE EXTRA REPO; do
+          printf '%s=%s\n' "$k" "${C[$k]}"
+      done; } >"$CONF_FILE" 2>/dev/null &&
+        msg "Saved" "Settings saved to $CONF_FILE\n\nLoad them next time with:  void-install --config $CONF_FILE\n(Passwords are not saved and will be asked again.)" ||
+        msg "Error" "Could not write $CONF_FILE"
+}
+load_config() { # only accepts known KEY=value lines; never executes the file
+    local k v
+    [ -r "$1" ] || { echo "Cannot read $1" >&2; exit 1; }
+    while IFS='=' read -r k v; do
+        [[ $k =~ ^[A-Z_]+$ ]] || continue
+        [ -n "${C[$k]+x}" ] && C[$k]=$v
+    done <"$1"
+}
+
+# -------------------------------------------------------------- installation --
+summary_text() {
+    local t=""
+    t+="${BOLD}Disk${NORM}\n$(layout_text)\n\n"
+    t+="${BOLD}System${NORM}\n"
+    t+="  Desktop:      $(profile_name "${C[PROFILE]}")\n"
+    t+="  Computer:     ${C[HOSTNAME]}     Language: ${C[LOCALE]}     Keyboard: ${C[KEYMAP]}\n"
+    t+="  Time zone:    ${C[TIMEZONE]}\n"
+    t+="  User:         ${C[USERNAME]:-(none)}$( [ "${C[ADMIN]}" = 1 ] && [ -n "${C[USERNAME]}" ] && echo ' (administrator)')     Root: $( [ "${C[ROOT_MODE]}" = set ] && echo 'password' || echo 'locked')\n"
+    t+="  Network:      NetworkManager (connections you set up here are copied over)\n"
+    t+="  Bootloader:   GRUB, installed to $(boot_disk)\n"
+    [ -n "${C[EXTRA]}" ] && t+="  Extra:        ${C[EXTRA]}\n"
+    printf '%s' "$t"
+}
+boot_disk() {
+    if [ "${C[DISK_MODE]}" = auto ]; then echo "${C[DISK]}"
+    elif [ -n "${C[P_ROOT]}" ]; then
+        local pk
+        pk=$(lsblk -no PKNAME "${C[P_ROOT]}" 2>/dev/null | head -1)
+        [ -n "$pk" ] && echo "/dev/$pk" || echo "${C[DISK]}"
+    fi
+}
+
+explain_failure() { # stage -> plain-language text
+    case $1 in
+        partition)  echo "The disk could not be partitioned. It may be in use, write-protected, or failing.\nTry unplugging other drives, or pick a different disk." ;;
+        format)     echo "A partition could not be formatted or mounted. Something may still be using the disk.\nGo back, re-select the disk, and try again." ;;
+        packages)   echo "Downloading or unpacking system packages failed. This is almost always a network problem or an unreachable download server.\nCheck the Network item (and optionally pick another Download server), then try again." ;;
+        configure)  echo "The system was installed but one configuration step failed." ;;
+        bootloader) echo "The bootloader (GRUB) could not be installed, so the computer may not start from this disk.\nOn UEFI computers make sure the EFI partition is correct; on older ones the disk may need a BIOS boot partition." ;;
+        *)          echo "An unexpected error occurred." ;;
+    esac
+}
+fail() { # stage
+    local tail
+    tail=$(tail -n 12 "$LOG" 2>/dev/null | sed 's/\\/\\\\/g')
+    msg "Installation problem" "${RED}Something went wrong.${NORM}\n\n$(explain_failure "$1")\n\n${BOLD}Last lines of the log:${NORM}\n$tail\n\nFull log: $LOG"
+    cleanup_mounts
+}
+
+cleanup_mounts() {
+    ((DRYRUN)) && return
+    ((MOUNTED)) || return
+    sync
+    umount -R "$TARGET" >>"$LOG" 2>&1 || { umount -Rl "$TARGET" >>"$LOG" 2>&1; }
+    swapoff -a 2>/dev/null
+    MOUNTED=0
+}
+
+stage_partition() { # auto mode only
+    local d=${C[DISK]} n=1 sg=() swap=${C[SWAP_GB]}
+    run swapoff -a
+    ((MOUNTED)) && cleanup_mounts
+    # unmount anything of this disk that is mounted
+    if ! ((DRYRUN)); then
+        lsblk -lnpo NAME "$d" | tac | while read -r p; do umount "$p" 2>/dev/null; done
+    fi
+    run wipefs -af "$d" || return 1
+    run sgdisk --zap-all "$d" || return 1
+    if ((UEFI)); then
+        sg+=(-n "$n:0:+1GiB" -t "$n:ef00" -c "$n:EFI")
+    else
+        sg+=(-n "$n:0:+1MiB" -t "$n:ef02" -c "$n:BIOSboot")
+    fi
+    ((n++))
+    # (BIOS: partition 1 is the 1 MiB bios_grub area; /boot lives on the root fs.)
+    ((swap > 0)) && { sg+=(-n "$n:0:+${swap}GiB" -t "$n:8200" -c "$n:swap"); ((n++)); }
+    if ((${C[SEP_HOME]})); then
+        local rsz=50; (($(disk_bytes "$d") < 160 * 1024 * 1024 * 1024)) && rsz=40
+        sg+=(-n "$n:0:+${rsz}GiB" -t "$n:8304" -c "$n:void-root"); ((n++))
+        sg+=(-n "$n:0:0" -t "$n:8302" -c "$n:home")
+    else
+        sg+=(-n "$n:0:0" -t "$n:8304" -c "$n:void-root")
+    fi
+    run sgdisk "${sg[@]}" "$d" || return 1
+    ((DRYRUN)) || { partprobe "$d"; udevadm settle; sleep 1; }
+    return 0
+}
+
+stage_format_mount() {
+    local row dev mp fs fmt desc
+    build_layout
+    for row in "${LAYOUT[@]}"; do
+        IFS='|' read -r dev mp fs fmt desc <<<"$row"
+        [ "$fmt" = 1 ] || continue
+        case $fs in
+            ext4)  run mkfs.ext4 -F -L void-root "$dev" || return 1 ;;
+            btrfs) run mkfs.btrfs -f -L void-root "$dev" || return 1 ;;
+            xfs)   run mkfs.xfs -f -L void-root "$dev" || return 1 ;;
+            vfat)  run mkfs.vfat -F32 -n EFI "$dev" || return 1 ;;
+            swap)  run mkswap -L swap "$dev" || return 1 ;;
+        esac
+    done
+    ((DRYRUN)) || udevadm settle
+    # mount: root first, then the others (shallowest mountpoint first)
+    run mkdir -p "$TARGET"
+    for row in "${LAYOUT[@]}"; do
+        IFS='|' read -r dev mp fs fmt desc <<<"$row"
+        [ "$mp" = / ] && { run mount "$dev" "$TARGET" || return 1; MOUNTED=1; }
+    done
+    for row in "${LAYOUT[@]}"; do
+        IFS='|' read -r dev mp fs fmt desc <<<"$row"
+        case $mp in /|swap) continue ;; esac
+        run mkdir -p "$TARGET$mp"
+        run mount "$dev" "$TARGET$mp" || return 1
+    done
+    # fstab must exist before packages are configured (initramfs / kernel hooks read it)
+    run mkdir -p "$TARGET/etc"
+    write_fstab || return 1
+    return 0
+}
+
+write_fstab() {
+    local row dev mp fs fmt desc uuid opts pass out=""
+    build_layout
+    local ordered=() r
+    for r in "${LAYOUT[@]}"; do [[ $r == *"|/|"* ]] && ordered+=("$r"); done   # root first
+    for r in "${LAYOUT[@]}"; do [[ $r == *"|/|"* ]] || ordered+=("$r"); done
+    for row in "${ordered[@]}"; do
+        IFS='|' read -r dev mp fs fmt desc <<<"$row"
+        if ((DRYRUN)); then uuid=DRYRUN-UUID
+        else
+            uuid=$(blkid -p -o value -s UUID "$dev")      # -p: probe the device, ignore stale cache
+            [ -n "$uuid" ] || { log "no UUID found for $dev"; return 1; }
+        fi
+        opts=defaults; pass=2
+        case $fs in
+            swap)  mp=none; opts=defaults; pass=0 ;;
+            btrfs) opts="defaults,compress=zstd"; pass=0 ;;
+            xfs)   pass=0 ;;
+        esac
+        [ "$mp" = / ] && [ "$fs" = ext4 ] && pass=1
+        out+="UUID=$uuid  $mp  $fs  $opts  0 $pass"$'\n'
+    done
+    out+="tmpfs  /tmp  tmpfs  defaults,nosuid,nodev  0 0"$'\n'
+    if ((DRYRUN)); then log "fstab would be:"; log "$out"; else printf '# Generated by void-install\n%s' "$out" >"$TARGET/etc/fstab"; fi
+}
+
+bind_mounts() {
+    ((DRYRUN)) && return 0
+    local f
+    for f in dev proc sys; do
+        mkdir -p "$TARGET/$f"
+        mount --rbind "/$f" "$TARGET/$f" >>"$LOG" 2>&1 && mount --make-rslave "$TARGET/$f" >>"$LOG" 2>&1
+    done
+}
+
+stage_packages() {
+    local arch pkgs
+    arch=$(xbps-uhelper arch 2>/dev/null || echo x86_64)
+    pkgs=$(all_packages)
+    log "packages: $pkgs"
+    run mkdir -p "$TARGET/var/db/xbps/keys" "$TARGET/usr/share" "$TARGET/etc/xbps.d"
+    run cp /var/db/xbps/keys/*.plist "$TARGET/var/db/xbps/keys/"
+    run cp -a /usr/share/xbps.d "$TARGET/usr/share/"
+    # carry over live xbps config (mirror choice, ignore list) to the new system
+    if ! ((DRYRUN)); then cp -a /etc/xbps.d/. "$TARGET/etc/xbps.d/" 2>/dev/null; fi
+    run_stage "Installing Void Linux" "Downloading and unpacking packages. This can take a while ..." \
+        env XBPS_ARCH="$arch" xbps-install -r "$TARGET" -SyU $pkgs || return 1
+    bind_mounts
+    run xbps-reconfigure -r "$TARGET" -f base-files
+    run_stage "Configuring packages" "Setting up installed packages ..." \
+        chroot "$TARGET" xbps-reconfigure -a || return 1
+    return 0
+}
+
+enable_service() {
+    [ -e "$TARGET/etc/sv/$1" ] || ((DRYRUN)) || { log "service $1 not found, skipping"; return 0; }
+    run ln -sf "/etc/sv/$1" "$TARGET/etc/runit/runsvdir/default/$1"
+}
+
+stage_configure() {
+    local k tz loc svc g groups xk
+    # ---- identity, locale, time
+    ((DRYRUN)) || echo "${C[HOSTNAME]}" >"$TARGET/etc/hostname"
+    if ! ((DRYRUN)); then
+        sed -i -e "s|^#\?KEYMAP=.*|KEYMAP=${C[KEYMAP]}|" "$TARGET/etc/rc.conf"
+        grep -q '^KEYMAP=' "$TARGET/etc/rc.conf" || echo "KEYMAP=${C[KEYMAP]}" >>"$TARGET/etc/rc.conf"
+        ln -sf "/usr/share/zoneinfo/${C[TIMEZONE]}" "$TARGET/etc/localtime"
+        if [ -f "$TARGET/etc/default/libc-locales" ]; then
+            loc=${C[LOCALE]}
+            sed -i -e "/^#${loc//./\\.} /s/^#//" "$TARGET/etc/default/libc-locales"
+            if grep -q '^LANG=' "$TARGET/etc/locale.conf" 2>/dev/null; then
+                sed -i "s|^LANG=.*|LANG=$loc|" "$TARGET/etc/locale.conf"
+            else
+                echo "LANG=$loc" >>"$TARGET/etc/locale.conf"
+            fi
+        fi
+    fi
+    inchroot xbps-reconfigure -f glibc-locales
+    # X11 keyboard layout for desktop sessions (best effort: console map prefix == xkb layout)
+    xk=${C[KEYMAP]%%-*}; [ "$xk" = uk ] && xk=gb
+    if ! ((DRYRUN)) && is_desktop && [ -e "$TARGET/usr/share/X11/xkb/symbols/$xk" ]; then
+        mkdir -p "$TARGET/etc/X11/xorg.conf.d"
+        printf 'Section "InputClass"\n    Identifier "keyboard-layout"\n    MatchIsKeyboard "on"\n    Option "XkbLayout" "%s"\nEndSection\n' "$xk" \
+            >"$TARGET/etc/X11/xorg.conf.d/00-keyboard.conf"
+    fi
+
+    # ---- users
+    groups="audio,video,cdrom,optical,floppy"
+    [ "${C[ADMIN]}" = 1 ] && groups="wheel,$groups"
+    for g in network bluetooth docker; do
+        if ((DRYRUN)) || chroot "$TARGET" getent group "$g" >/dev/null 2>&1; then groups+=",$g"; fi
+    done
+    if [ -n "${C[USERNAME]}" ]; then
+        run chroot "$TARGET" useradd -m -G "$groups" -c "${C[FULLNAME]:-${C[USERNAME]}}" -s /bin/bash "${C[USERNAME]}" || return 1
+        if ! ((DRYRUN)); then
+            printf '%s:%s\n' "${C[USERNAME]}" "$USERPASS" | chroot "$TARGET" chpasswd -c SHA512 || return 1
+        fi
+    fi
+    if [ "${C[ROOT_MODE]}" = set ]; then
+        if ! ((DRYRUN)); then printf 'root:%s\n' "$ROOTPASS" | chroot "$TARGET" chpasswd -c SHA512 || return 1; fi
+    else
+        inchroot passwd -l root
+    fi
+    if ! ((DRYRUN)) && [ -d "$TARGET/etc/sudoers.d" ] && [ "${C[ADMIN]}" = 1 ]; then
+        echo '%wheel ALL=(ALL:ALL) ALL' >"$TARGET/etc/sudoers.d/wheel"
+        chmod 440 "$TARGET/etc/sudoers.d/wheel"
+    fi
+    ((DRYRUN)) || cp -n "$TARGET"/etc/skel/.[bix]* "$TARGET/root/" 2>/dev/null
+
+    # ---- networking: NetworkManager only (it starts wpa_supplicant itself via D-Bus)
+    if ! ((DRYRUN)); then
+        # "Configure once": copy Wi-Fi/Ethernet profiles made in the live session.
+        if ls /etc/NetworkManager/system-connections/* >/dev/null 2>&1; then
+            mkdir -p "$TARGET/etc/NetworkManager/system-connections"
+            cp -a /etc/NetworkManager/system-connections/. "$TARGET/etc/NetworkManager/system-connections/"
+            chmod 600 "$TARGET"/etc/NetworkManager/system-connections/* 2>/dev/null
+        fi
+        # make sure no competing network daemons start
+        rm -f "$TARGET"/etc/runit/runsvdir/default/{dhcpcd,wpa_supplicant,dhcpcd-eth0,connmand,wicd}
+    fi
+
+    # ---- audio (PipeWire, per the Void handbook)
+    if ! ((DRYRUN)) && is_desktop; then
+        mkdir -p "$TARGET/etc/pipewire/pipewire.conf.d" "$TARGET/etc/alsa/conf.d" "$TARGET/etc/xdg/autostart"
+        ln -sf /usr/share/applications/pipewire.desktop "$TARGET/etc/xdg/autostart/"
+        ln -sf /usr/share/examples/wireplumber/10-wireplumber.conf "$TARGET/etc/pipewire/pipewire.conf.d/"
+        ln -sf /usr/share/examples/pipewire/20-pipewire-pulse.conf "$TARGET/etc/pipewire/pipewire.conf.d/"
+        ln -sf /usr/share/alsa/alsa.conf.d/50-pipewire.conf "$TARGET/etc/alsa/conf.d/"
+        ln -sf /usr/share/alsa/alsa.conf.d/99-pipewire-default.conf "$TARGET/etc/alsa/conf.d/"
+    fi
+
+    # ---- services
+    for svc in dbus NetworkManager chronyd $(profile_services "${C[PROFILE]}") $(hardware_services); do
+        enable_service "$svc"
+    done
+
+    # ---- friendly console hint (matters most for the minimal profile)
+    if ! ((DRYRUN)); then
+        cat >"$TARGET/etc/motd" <<'EOF'
+
+  Welcome to Void Linux.
+    Connect to Wi-Fi ........ nmtui
+    Update everything ....... sudo xbps-install -Su
+    Search for software ..... xbps-query -Rs <name>
+    Install software ........ sudo xbps-install <name>
+
+EOF
+    fi
+    return 0
+}
+
+stage_bootloader() {
+    local disk args
+    disk=$(boot_disk)
+    # A generic (not host-only) initramfs boots on any hardware and with any root fs driver.
+    run chroot "$TARGET" dracut --no-hostonly --force --regenerate-all || return 1
+    if [ "${C[DISK_MODE]}" = manual ] && [ -d "$TARGET/etc/default" ] && ! ((DRYRUN)); then
+        grep -q '^GRUB_DISABLE_OS_PROBER' "$TARGET/etc/default/grub" 2>/dev/null &&
+            sed -i 's/^GRUB_DISABLE_OS_PROBER.*/GRUB_DISABLE_OS_PROBER=false/' "$TARGET/etc/default/grub" ||
+            echo 'GRUB_DISABLE_OS_PROBER=false' >>"$TARGET/etc/default/grub"
+    fi
+    if ((UEFI)); then
+        local tgt=x86_64-efi; [ "$EFI_BITS" = 32 ] && tgt=i386-efi
+        args=(--target=$tgt --efi-directory=/boot/efi --bootloader-id=Void --recheck)
+        if ! run chroot "$TARGET" grub-install "${args[@]}"; then
+            log "grub-install failed, retrying in removable mode"
+            run chroot "$TARGET" grub-install "${args[@]}" --removable || return 1
+        fi
+    else
+        run chroot "$TARGET" grub-install --target=i386-pc --recheck "$disk" || return 1
+    fi
+    run chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg || return 1
+    return 0
+}
+
+do_install() {
+    local why
+    why=$(missing_items)
+    if [ -n "$why" ]; then
+        msg "Not ready yet" "A few things still need your attention:\n\n  ${RED}${why// /, }${NORM}\n\nOpen those items in the main menu and fill them in."
+        return 1
+    fi
+    why=$(validate_disk) || { msg "Disk problem" "$why"; return 1; }
+
+    dlg --title " Checking " --infobox "Checking your internet connection ..." 4 "$BOX_W"
+    if ! ((DRYRUN)) && ! have_internet; then
+        msg "No internet connection" "${RED}You are not connected to the internet.${NORM}\n\nVoid is downloaded while installing. Open ${BOLD}Network${NORM} in the main menu, connect, and try again."
+        return 1
+    fi
+
+    local note=""
+    [ "${C[DISK_MODE]}" = auto ] && note="${RED}Everything on ${C[DISK]} will be erased.${NORM} "
+    yesno "Ready to install?" "Please check the summary. $note\n\n$(summary_text)\n\n${BOLD}Start the installation now?${NORM}" defaultno || return 1
+
+    : >"$LOG"; log "=== install started $(date) ==="; log "$(printf '%b' "$(summary_text | sed -E 's/\\Z.//g')")"
+    if [ "${C[DISK_MODE]}" = auto ]; then
+        dlg --title " Step 1/5: Partitioning " --infobox "Creating partitions on ${C[DISK]} ..." 4 "$BOX_W"
+        stage_partition || { fail partition; return 1; }
+    fi
+    dlg --title " Step 2/5: Formatting " --infobox "Creating file systems and mounting them ..." 4 "$BOX_W"
+    stage_format_mount || { fail format; return 1; }
+    stage_packages || { fail packages; return 1; }
+    dlg --title " Step 4/5: Configuring " --infobox "Creating your account, network and services ..." 4 "$BOX_W"
+    stage_configure || { fail configure; return 1; }
+    dlg --title " Step 5/5: Bootloader " --infobox "Building the boot image and installing GRUB ...\n(this can take a minute)" 5 "$BOX_W"
+    stage_bootloader || { fail bootloader; return 1; }
+
+    ((DRYRUN)) || cp "$LOG" "$TARGET/var/log/void-install.log" 2>/dev/null
+    cleanup_mounts
+    finish_screen
+    return 0
+}
+
+finish_screen() {
+    local pick
+    pick=$(menu "Done!" "${GREEN}Void Linux has been installed successfully.${NORM}\n\nRemove the USB stick / disc, then restart. Log in as ${BOLD}${C[USERNAME]:-root}${NORM}.\nYour network connection is remembered. If anything is missing, run ${BOLD}nmtui${NORM}.\nA copy of this installation log is at /var/log/void-install.log on the new system." reboot \
+        reboot "Restart now" \
+        shell  "Stay in the live system (command line)" \
+        off    "Power off") || pick=shell
+    case $pick in
+        reboot) clear; ((DRYRUN)) && echo "(dry run) reboot" || reboot ;;
+        off)    clear; ((DRYRUN)) && echo "(dry run) poweroff" || poweroff ;;
+        *)      clear; echo "Installation finished. Type 'reboot' when ready." ;;
+    esac
+}
+
+welcome() {
+    msg "Welcome to Void Linux" "This guided installer will put Void Linux on your computer.\n\n  ${BOLD}Up / Down${NORM}   move          ${BOLD}Enter${NORM}  select\n  ${BOLD}Tab${NORM}         switch buttons    ${BOLD}Esc${NORM}    go back\n\nGo through the main menu from top to bottom: ${BOLD}Network${NORM} first (the install\ndownloads Void), then disk, user and desktop. Nothing is written to your disk\nuntil you confirm on the final summary screen.\n\nBoot mode: $( ((UEFI)) && echo "UEFI" || echo "BIOS (legacy)" )$( ((DRYRUN)) && echo "     ${RED}DRY RUN - nothing will be changed${NORM}")"
+}
+
+usage() {
+    cat <<EOF
+$PROG $VERSION - friendly installer for Void Linux
+Usage: $PROG [--config FILE] [--dry-run] [--list-packages PROFILE] [--help]
+EOF
+}
+
+# --------------------------------------------------------------------- main ---
+main() {
+    local orig=("$@")
+    while (($#)); do
+        case $1 in
+            --dry-run) DRYRUN=1 ;;
+            --config) load_config "$2"; shift ;;
+            --list-packages) C[PROFILE]=$2; C[DISK_MODE]=auto; { base_packages; profile_packages "$2"; } | tr ' \n' '\n\n' | grep -v '^$' | sort -u; exit 0 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        shift
+    done
+    if ((EUID != 0)) && ! ((DRYRUN)); then
+        exec sudo "$0" "${orig[@]}"
+    fi
+    command -v dialog >/dev/null || { echo "dialog is required." >&2; exit 1; }
+    trap 'cleanup_mounts; clear' EXIT
+    setup_theme
+    if ((SCR_C < 76 || SCR_L < 22)); then
+        echo "Your terminal is ${SCR_C}x${SCR_L}; at least 76x22 is needed." >&2
+    fi
+    welcome
+    main_menu
+}
+# Allow `source void-install` for tests without starting the UI.
+[ "${BASH_SOURCE[0]}" = "$0" ] && main "$@"

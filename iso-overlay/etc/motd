@@ -1,0 +1,11 @@
+
+  Void Linux - friendly installer edition
+
+  The installer starts automatically on this screen.
+  If you ever leave it, type any of these to get back in:
+
+        installer          (or)   void-install
+
+  Wi-Fi / network setup:    nmtui
+  Other consoles (Alt+F2 ...): log in as  anon / voidlinux  (or root / voidlinux)
+
